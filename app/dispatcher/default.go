@@ -124,6 +124,13 @@ func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router rou
 	return nil
 }
 
+func (d *DefaultDispatcher) UDPRoutePolicy() (uint64, bool) {
+	if r, ok := d.router.(interface{ UDPRoutePolicy() (uint64, bool) }); ok {
+		return r.UDPRoutePolicy()
+	}
+	return 0, d.router != nil
+}
+
 // Type implements common.HasType.
 func (*DefaultDispatcher) Type() interface{} {
 	return routing.DispatcherType()
@@ -510,7 +517,13 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 
 	if flow := session.TUNUDPDispatchFromContext(ctx); flow != nil {
 		ctx = session.ContextWithTUNUDPDispatch(ctx, nil)
-		if !flow.Bind(ctx, ruleTag) {
+		var mode session.UDPFullConeMode
+		if h, ok := handler.(interface {
+			UDPFullConeMode(net.Destination) session.UDPFullConeMode
+		}); ok {
+			mode = h.UDPFullConeMode(ob.Target)
+		}
+		if !flow.Bind(ctx, ruleTag, mode) {
 			return
 		}
 	}

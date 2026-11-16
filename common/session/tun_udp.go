@@ -12,8 +12,18 @@ import (
 // the actual outbound.
 type TUNUDPDispatch struct {
 	Peek func(*buf.Buffer, time.Duration) error
-	Bind func(context.Context, string) bool
+	Bind func(ctx context.Context, rule string, mode UDPFullConeMode) bool
 }
+
+// UDPFullConeMode separates transports that can carry a destination and a
+// reply address on each datagram. Zero means the target needs its own link.
+type UDPFullConeMode uint8
+
+const (
+	UDPFullConeNone UDPFullConeMode = iota
+	UDPFullConeNative
+	UDPFullConeMux
+)
 
 type tunUDPDispatchKey struct{}
 

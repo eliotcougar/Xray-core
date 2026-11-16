@@ -177,6 +177,40 @@ func (h *Handler) Tag() string {
 	return h.tag
 }
 
+func (h *Handler) udpMux(port net.Port) (*mux.ClientManager, bool) {
+	if h.mux == nil {
+		return nil, false
+	}
+	if port == 443 {
+		switch h.udp443 {
+		case "reject":
+			return nil, true
+		case "skip":
+			return nil, false
+		}
+	}
+	client := h.xudp
+	if client == nil {
+		client = h.mux
+	}
+	if !client.Enabled {
+		return nil, false
+	}
+	return client, false
+}
+
+func (h *Handler) UDPFullConeMode(target net.Destination) session.UDPFullConeMode {
+	if client, rejected := h.udpMux(target.Port); rejected {
+		return session.UDPFullConeNone
+	} else if client != nil {
+		return session.UDPFullConeMux
+	}
+	if p, ok := h.proxy.(interface{ SupportsUDPFullCone(net.Destination) bool }); ok && p.SupportsUDPFullCone(target) {
+		return session.UDPFullConeNative
+	}
+	return session.UDPFullConeNone
+}
+
 // Dispatch implements proxy.Outbound.Dispatch.
 func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	outbounds := session.OutboundsFromContext(ctx)
@@ -217,28 +251,21 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 				common.Interrupt(link.Reader)
 			}
 		}
-		if ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 {
-			switch h.udp443 {
-			case "reject":
+		if ob.Target.Network == net.Network_UDP {
+			client, rejected := h.udpMux(ob.Target.Port)
+			if rejected {
 				test(errors.New("XUDP rejected UDP/443 traffic"))
 				return
-			case "skip":
-				goto out
 			}
-		}
-		if h.xudp != nil && ob.Target.Network == net.Network_UDP {
-			if !h.xudp.Enabled {
-				goto out
+			if client != nil {
+				test(client.Dispatch(ctx, link))
+				return
 			}
-			test(h.xudp.Dispatch(ctx, link))
-			return
-		}
-		if h.mux.Enabled {
+		} else if h.mux.Enabled {
 			test(h.mux.Dispatch(ctx, link))
 			return
 		}
 	}
-out:
 	err := h.proxy.Process(ctx, link, h)
 	var errC error
 	if err != nil {

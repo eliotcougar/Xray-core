@@ -19,7 +19,7 @@ import (
 // Router is an implementation of routing.Router.
 type Router struct {
 	domainStrategy Config_DomainStrategy
-	rules          atomic.Pointer[[]*Rule]
+	rules          atomic.Pointer[ruleSet]
 	script         *scriptEngine
 	balancers      atomic.Pointer[map[string]*Balancer]
 	dns            dns.Client
@@ -28,6 +28,19 @@ type Router struct {
 	ohm        outbound.Manager
 	dispatcher routing.Dispatcher
 	mu         sync.Mutex
+}
+
+type ruleSet struct {
+	rules     []*Rule
+	revision  uint64
+	processes bool
+}
+
+// UDPRoutePolicy reports which routing snapshot a cached UDP flow belongs to
+// and whether socket ownership can affect its route.
+func (r *Router) UDPRoutePolicy() (uint64, bool) {
+	rules := r.rules.Load()
+	return rules.revision, rules.processes || r.script != nil
 }
 
 // Route is an implementation of routing.Route.
@@ -54,7 +67,7 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		r.script = script
 	}
 
-	r.rules.Store(new([]*Rule))
+	r.rules.Store(new(ruleSet))
 	r.balancers.Store(&map[string]*Balancer{})
 	return r.ReloadRules(config, false)
 }
@@ -96,16 +109,17 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	oldRules := *r.rules.Load()
+	old := r.rules.Load()
 	oldBalancers := *r.balancers.Load()
 
-	var newRules []*Rule
+	next := &ruleSet{revision: old.revision + 1}
 	newBalancers := make(map[string]*Balancer)
-	existTags := make(map[string]bool, len(oldRules)+len(config.Rule))
+	existTags := make(map[string]bool, len(old.rules)+len(config.Rule))
 	if shouldAppend {
-		newRules = append(newRules, oldRules...)
+		next.rules = append(next.rules, old.rules...)
+		next.processes = old.processes
 		maps.Copy(newBalancers, oldBalancers)
-		for _, rule := range oldRules {
+		for _, rule := range old.rules {
 			existTags[rule.RuleTag] = true
 		}
 	}
@@ -131,6 +145,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			Condition: cond,
 			Tag:       rule.GetTag(),
 			RuleTag:   rule.GetRuleTag(),
+			process:   len(rule.Process) != 0,
 		}
 		if rr.RuleTag != "" && existTags[rr.RuleTag] {
 			return errors.New("duplicate ruleTag ", rr.RuleTag)
@@ -150,13 +165,14 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			}
 			rr.Balancer = brule
 		}
-		newRules = append(newRules, rr)
+		next.rules = append(next.rules, rr)
+		next.processes = next.processes || rr.process
 	}
 
 	r.balancers.Store(&newBalancers)
-	r.rules.Store(&newRules)
+	r.rules.Store(next)
 	if !shouldAppend {
-		closeWebhooks(oldRules)
+		closeWebhooks(old.rules)
 	}
 	return nil
 }
@@ -170,24 +186,27 @@ func (r *Router) RemoveRule(tag string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	oldRules := *r.rules.Load()
-	newRules := make([]*Rule, 0, len(oldRules))
+	old := r.rules.Load()
+	next := &ruleSet{rules: make([]*Rule, 0, len(old.rules)), revision: old.revision + 1}
 	var removed []*Rule
-	for _, rule := range oldRules {
+	for _, rule := range old.rules {
 		if rule.RuleTag != tag {
-			newRules = append(newRules, rule)
+			next.rules = append(next.rules, rule)
+			next.processes = next.processes || rule.process
 		} else {
 			removed = append(removed, rule)
 		}
 	}
-	r.rules.Store(&newRules)
-	closeWebhooks(removed)
+	if len(removed) > 0 {
+		r.rules.Store(next)
+		closeWebhooks(removed)
+	}
 	return nil
 }
 
 // ListRule implements routing.Router
 func (r *Router) ListRule() []routing.Route {
-	rules := *r.rules.Load()
+	rules := r.rules.Load().rules
 	ruleList := make([]routing.Route, 0, len(rules))
 	for _, rule := range rules {
 		ruleList = append(ruleList, &Route{
@@ -208,7 +227,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 		ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
 	}
 
-	rules := *r.rules.Load()
+	rules := r.rules.Load().rules
 
 	for _, rule := range rules {
 		if rule.Apply(ctx) {
@@ -258,7 +277,7 @@ func (r *Router) Close() error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	closeWebhooks(*r.rules.Load())
+	closeWebhooks(r.rules.Load().rules)
 	return nil
 }
 

@@ -117,8 +117,8 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 	if handler != nil {
 		s.handle = handler.HandleConnection
 		s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)
-		if _, ok := handler.(*Handler); ok {
-			s.udp.routes = newUDPRoutes()
+		if h, ok := handler.(*Handler); ok {
+			s.udp.routes = newUDPRoutes(h.dispatcher)
 		}
 	}
 	return s, nil

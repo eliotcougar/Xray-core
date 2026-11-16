@@ -8,6 +8,7 @@ import (
 	xlua "github.com/xtls/xray-core/common/lua"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -154,6 +155,10 @@ func readLuaRouteResult(L *lua.LState) (string, string, error) {
 type processFinder func(string, string, uint16, string, uint16) (int, string, string, error)
 
 func findProcess(ctx routing.Context, finder processFinder) (int, string, string, error) {
+	if sc, ok := ctx.(*routing_session.Context); ok && sc.Inbound != nil && sc.Inbound.Process != nil {
+		p := sc.Inbound.Process
+		return p.ID, p.Name, p.Path, p.Err
+	}
 	sources := ctx.GetSourceIPs()
 	if len(sources) == 0 {
 		return 0, "", "", errors.New("process lookup requires a source IP")
