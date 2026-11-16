@@ -16,6 +16,7 @@ type Rule struct {
 	Balancer  *Balancer
 	Condition Condition
 	Webhook   *WebhookNotifier
+	process   bool
 }
 
 func (r *Rule) GetTag() (string, error) {

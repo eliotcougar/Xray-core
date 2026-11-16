@@ -2,7 +2,7 @@ package tun
 
 import (
 	"context"
-	"runtime"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,6 +46,15 @@ type udpTestOutbound struct {
 }
 
 func (h *udpTestOutbound) Tag() string { return h.tag }
+func (h *udpTestOutbound) UDPFullConeMode(d net.Destination) session.UDPFullConeMode {
+	switch d.Port {
+	case 447, 448:
+		return session.UDPFullConeNone
+	case 450, 451:
+		return session.UDPFullConeMux
+	}
+	return session.UDPFullConeNative
+}
 
 func (h *udpTestOutbound) Dispatch(ctx context.Context, link *transport.Link) {
 	id := h.next.Add(1)
@@ -63,9 +72,6 @@ func (h *udpTestOutbound) Dispatch(ctx context.Context, link *transport.Link) {
 }
 
 func TestUDPDispatchKeepsAssociationsWithinRoute(t *testing.T) {
-	if runtime.GOOS == "android" {
-		t.Skip("synthetic packets have no Android socket owner")
-	}
 	const fakeDomain = "udp.example"
 	instance := new(core.Instance)
 	ctx := context.WithValue(t.Context(), core.XrayKey(1), instance)
@@ -93,6 +99,7 @@ func TestUDPDispatchKeepsAssociationsWithinRoute(t *testing.T) {
 	if err := r.Init(ctx, &router.Config{Rule: []*router.RoutingRule{
 		{TargetTag: &router.RoutingRule_Tag{Tag: "fake"}, Domain: domains},
 		{TargetTag: &router.RoutingRule_Tag{Tag: "dns"}, PortList: &net.PortList{Range: []*net.PortRange{{From: 53, To: 53}}}},
+		{TargetTag: &router.RoutingRule_Tag{Tag: "dns"}, Process: []string{"2000"}, PortList: &net.PortList{Range: []*net.PortRange{{From: 449, To: 449}}}},
 	}}, nil, om, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +114,12 @@ func TestUDPDispatchKeepsAssociationsWithinRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	var uid atomic.Int32
+	uid.Store(2000)
+	s.(*stack).udp.routes.owner = func(net.Destination, net.Destination) *session.SocketProcess {
+		id := int(uid.Load())
+		return &session.SocketProcess{ID: id, Name: strconv.Itoa(id)}
+	}
 	src := net.UDPDestination(net.ParseAddress("10.90.0.1"), 53001)
 	deliver := func(address net.Address, port net.Port, tag string) udpTestDelivery {
 		t.Helper()
@@ -133,9 +146,78 @@ func TestUDPDispatchKeepsAssociationsWithinRoute(t *testing.T) {
 	if same := deliver(ip, 444, "direct"); same.association != first.association {
 		t.Fatal("same route lost its FullCone association")
 	}
+	if a, b := deliver(ip, 447, "direct"), deliver(ip, 448, "direct"); a.association == first.association || a.association == b.association {
+		t.Fatal("fixed-target UDP links were shared")
+	}
+	if a, b := deliver(ip, 450, "direct"), deliver(ip, 451, "direct"); a.association == first.association || a.association != b.association {
+		t.Fatal("compatible packet links did not share a separate mapping")
+	}
 	a := deliver(fakeIP, 445, "fake")
 	b := deliver(fakeIP, 446, "fake")
 	if a.association == b.association || a.target.Address.String() != fakeDomain || b.target.Address.String() != fakeDomain {
 		t.Fatalf("FakeDNS targets were not dispatched separately: %+v and %+v", a, b)
+	}
+	owner := deliver(ip, 449, "dns")
+	uid.Store(10001)
+	if next := deliver(ip, 449, "direct"); next.association == owner.association {
+		t.Fatal("a reused tuple inherited the previous owner's association")
+	}
+	if err := r.ReloadRules(&router.Config{Rule: []*router.RoutingRule{
+		{TargetTag: &router.RoutingRule_Tag{Tag: "dns"}, Networks: []net.Network{net.Network_UDP}},
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	deliver(ip, 444, "dns") // The same tuple was previously an alias of the direct route.
+}
+
+func TestUDPDestinationAliasesYieldToNewFlows(t *testing.T) {
+	var h *udpConnectionHandler
+	bound := make(chan *udpConn, 1)
+	h = newUdpConnectionHandler(func(conn net.Conn, dst net.Destination) {
+		c := conn.(*udpConn)
+		ctx := session.ContextWithInbound(t.Context(), &session.Inbound{})
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{OriginalTarget: dst, Target: dst, Tag: "direct"}})
+		if h.routes.bind(c, ctx, "udp", session.UDPFullConeNative) {
+			bound <- c
+		} else {
+			bound <- nil
+		}
+	}, nil)
+	h.routes = newUDPRoutes(nil)
+	h.routes.owner = func(net.Destination, net.Destination) *session.SocketProcess { return nil }
+	defer h.routes.close()
+	src := net.UDPDestination(net.ParseAddress("10.8.0.2"), 36000)
+	ip := net.ParseAddress("192.0.2.3")
+	send := func(src net.Destination, port net.Port) *udpConn {
+		t.Helper()
+		h.HandlePacket(src, net.UDPDestination(ip, port), buf.FromBytes([]byte{1}))
+		select {
+		case c := <-bound:
+			return c
+		case <-time.After(3 * time.Second):
+			t.Fatal("new UDP tuple was not admitted")
+			return nil
+		}
+	}
+	primary := send(src, 1)
+	if primary == nil {
+		t.Fatal("missing initial association")
+	}
+	for i := 2; i <= udpFlowLimit; i++ {
+		if send(src, net.Port(i)) != nil {
+			t.Fatal("compatible destination opened a new socket")
+		}
+		packets, err := primary.ReadMultiBuffer()
+		buf.ReleaseMulti(packets)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := net.UDPDestination(src.Address, src.Port+1)
+	if send(other, 53) == nil {
+		t.Fatal("an unrelated DNS flow was rejected")
+	}
+	if send(src, 2) != nil {
+		t.Fatal("evicting a cold alias closed its shared socket")
 	}
 }

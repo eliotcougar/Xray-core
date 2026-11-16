@@ -267,6 +267,12 @@ func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Wr
 	return nil
 }
 
+// SupportsUDPFullCone reports whether both directions retain packet addresses.
+func (h *Handler) SupportsUDPFullCone(net.Destination) bool {
+	return h.config.DestinationOverride == nil && !h.usesDialerProxy &&
+		h.config.ProxyProtocol == 0 && len(h.finalRules) == 0
+}
+
 func isValidAddress(addr *net.IPOrDomain) bool {
 	if addr == nil {
 		return false

@@ -142,6 +142,21 @@ func (h *Handler) Close() error {
 	return nil
 }
 
+func (h *Handler) SupportsUDPFullCone(target net.Destination) bool {
+	return h.usesXUDP(h.server.User.Account.(*vless.MemoryAccount).Flow, target.Port)
+}
+
+func (h *Handler) usesXUDP(flow string, port net.Port) bool {
+	switch flow {
+	case vless.XRV + "-udp443":
+		return true
+	case vless.XRV:
+		return port != 443
+	default:
+		return h.cone && port != 53 && port != 443
+	}
+}
+
 // Process implements proxy.Outbound.Process().
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
@@ -300,7 +315,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	clientReader := link.Reader // .(*pipe.Reader)
 	clientWriter := link.Writer // .(*pipe.Writer)
 	trafficState := proxy.NewTrafficState(account.ID.Bytes())
-	if request.Command == protocol.RequestCommandUDP && (requestAddons.Flow == vless.XRV || (h.cone && request.Port != 53 && request.Port != 443)) {
+	if request.Command == protocol.RequestCommandUDP && h.usesXUDP(account.Flow, request.Port) {
 		request.Command = protocol.RequestCommandMux
 		request.Address = net.DomainAddress("v1.mux.cool")
 		request.Port = net.Port(666)

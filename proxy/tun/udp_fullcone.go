@@ -119,6 +119,10 @@ func (c *udpConn) Read(p []byte) (int, error) {
 
 func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for i, b := range mb {
+		if !c.canReply() {
+			buf.ReleaseMulti(mb[i:])
+			return io.ErrClosedPipe
+		}
 		dst := c.dst
 		if b.UDP != nil {
 			if b.UDP.Address.Family().IsDomain() {
@@ -139,6 +143,9 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 // Write returning packets back
 func (c *udpConn) Write(p []byte) (int, error) {
+	if !c.canReply() {
+		return 0, io.ErrClosedPipe
+	}
 	// sending packets back mean sending payload with source/destination reversed
 	err := c.handler.writePacket(p, c.dst, c.src)
 	if err != nil {
