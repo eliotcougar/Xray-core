@@ -47,6 +47,8 @@ type Inbound struct {
 	Name string
 	// User is the user that authenticates for the inbound. May be nil if the protocol allows anonymous traffic.
 	User *protocol.MemoryUser
+	// Process is the socket owner lookup made against the original packet tuple, when available.
+	Process *SocketProcess
 	// VlessRoute is the user-sent VLESS UUID's 7th<<8 | 8th bytes.
 	VlessRoute net.Port
 	// Used by splice copy. Conn is actually internet.Connection. May be nil.
@@ -56,6 +58,13 @@ type Inbound struct {
 	// CanSpliceCopy is a property for this connection
 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
 	CanSpliceCopy int
+}
+
+type SocketProcess struct {
+	ID   int
+	Name string
+	Path string
+	Err  error
 }
 
 // Outbound is the metadata of an outbound connection.

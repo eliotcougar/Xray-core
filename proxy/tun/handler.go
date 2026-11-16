@@ -217,6 +217,11 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
+	udp, _ := conn.(*udpConn)
+	routedUDP := udp != nil && udp.handler.routes != nil
+	if routedUDP && !udp.handler.routes.track(udp, cancel) {
+		return
+	}
 	ctx = c.ContextWithID(ctx, session.NewID())
 
 	source := net.DestinationFromAddr(conn.RemoteAddr())
@@ -229,6 +234,10 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 		User: &protocol.MemoryUser{
 			Level: t.config.UserLevel,
 		},
+	}
+	if routedUDP {
+		inbound.Process = udp.socketOwner()
+		ctx = session.ContextWithTUNUDPDispatch(ctx, udp.routeDispatch(ctx))
 	}
 
 	ctx = session.ContextWithInbound(ctx, &inbound)

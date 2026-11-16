@@ -117,6 +117,9 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 	if handler != nil {
 		s.handle = handler.HandleConnection
 		s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)
+		if _, ok := handler.(*Handler); ok {
+			s.udp.routes = newUDPRoutes()
+		}
 	}
 	return s, nil
 }
@@ -129,6 +132,9 @@ func (s *stack) Start() error {
 
 // Close is called by Handler to shut down the stack
 func (s *stack) Close() error {
+	if s.udp != nil && s.udp.routes != nil {
+		s.udp.routes.close()
+	}
 	s.mu.Lock()
 	s.closed = true
 	conns := make([]*tcpConn, 0, len(s.conns))

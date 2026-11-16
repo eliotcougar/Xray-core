@@ -16,6 +16,7 @@ type udpConnectionHandler struct {
 	sync.RWMutex
 
 	udpConns map[net.Destination]*udpConn
+	routes   *udpRoutes
 
 	handleConnection func(conn net.Conn, dest net.Destination)
 	writePacket      func(data []byte, src net.Destination, dst net.Destination) error
@@ -35,6 +36,10 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
 // this custom handler support FullCone NAT of returning packets, binding connection only by the source addr:port
 func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) {
 	data.UDP = &dst
+	if u.routes != nil {
+		u.routes.packet(u, src, dst, data)
+		return
+	}
 
 	u.RLock()
 	conn, found := u.udpConns[src]
@@ -67,6 +72,10 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 }
 
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
+	if u.routes != nil {
+		u.routes.finish(conn)
+		return
+	}
 	u.Lock()
 	// Close runs twice per flow; a newer conn may already own this src.
 	if u.udpConns[conn.src] == conn {
@@ -79,6 +88,7 @@ func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 // udp connection abstraction
 type udpConn struct {
 	handler *udpConnectionHandler
+	route   udpRouteState
 
 	queue *packetQueue
 	src   net.Destination
