@@ -120,10 +120,12 @@ func (c *CacheController) writeAndShrink(expiredKeys []string) {
 	}
 
 	for _, domain := range expiredKeys {
-		rec := c.ips[domain]
-		if rec == nil {
+		current := c.ips[domain]
+		if current == nil {
 			continue
 		}
+		// Readers can retain a record after releasing the cache lock.
+		rec := *current
 		if rec.A != nil && rec.A.Expire.Before(now) {
 			rec.A = nil
 		}
@@ -132,6 +134,8 @@ func (c *CacheController) writeAndShrink(expiredKeys []string) {
 		}
 		if rec.A == nil && rec.AAAA == nil {
 			delete(c.ips, domain)
+		} else if rec.A != current.A || rec.AAAA != current.AAAA {
+			c.ips[domain] = &rec
 		}
 	}
 
