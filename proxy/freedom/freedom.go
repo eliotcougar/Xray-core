@@ -472,6 +472,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			reader = buf.NewReader(conn)
 		} else {
 			reader = NewPacketReader(conn, h, defaultRule, UDPOverride, destination)
+			if packets, ok := reader.(*PacketReader); ok && inbound != nil && inbound.Name == "tun" {
+				packets.fullDatagrams = true
+			}
 		}
 		if err := buf.Copy(reader, output, buf.UpdateActivity(timer)); err != nil {
 			return errors.New("failed to process response").Base(err)
@@ -527,23 +530,28 @@ type PacketReader struct {
 	IsOverridden      bool
 	InitUnchangedAddr net.Address
 	InitChangedAddr   net.Address
+	fullDatagrams     bool
 }
 
 func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	b := buf.New()
-	b.Resize(0, buf.Size)
 	for {
-		n, d, err := r.PacketConnWrapper.ReadFrom(b.Bytes())
+		var b *buf.Buffer
+		var d net.Addr
+		var err error
+		if r.fullDatagrams {
+			b, d, err = readFullUDP(r.PacketConn)
+		} else {
+			b, d, err = readUDP(r.PacketConn, buf.New(), buf.Size)
+		}
 		if err != nil {
-			b.Release()
 			return nil, err
 		}
 		udpAddr := d.(*net.UDPAddr)
 		sourceAddr := net.IPAddress(udpAddr.IP)
 		if rule := r.Handler.matchFinalRule(net.Network_UDP, sourceAddr, net.Port(udpAddr.Port), r.DefaultRule); rule != nil && rule.action == RuleAction_Block {
+			b.Release()
 			continue
 		}
-		b.Resize(0, int32(n))
 
 		// if udp dest addr is changed, we are unable to get the correct src addr
 		// so we don't attach src info to udp packet, break cone behavior, assuming the dial dest is the expected scr addr
@@ -558,7 +566,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			}
 		}
 		if r.Counter != nil {
-			r.Counter.Add(int64(n))
+			r.Counter.Add(int64(b.Len()))
 		}
 		return buf.MultiBuffer{b}, nil
 	}
