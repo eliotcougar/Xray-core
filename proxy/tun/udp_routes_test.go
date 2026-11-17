@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"io"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -184,7 +185,7 @@ func TestUDPDestinationAliasesYieldToNewFlows(t *testing.T) {
 		}
 	}, nil)
 	h.routes = newUDPRoutes(nil)
-	h.routes.owner = func(net.Destination, net.Destination) *session.SocketProcess { return nil }
+	h.routes.owner = nil
 	defer h.routes.close()
 	src := net.UDPDestination(net.ParseAddress("10.8.0.2"), 36000)
 	ip := net.ParseAddress("192.0.2.3")
@@ -203,7 +204,7 @@ func TestUDPDestinationAliasesYieldToNewFlows(t *testing.T) {
 	if primary == nil {
 		t.Fatal("missing initial association")
 	}
-	for i := 2; i <= udpFlowLimit; i++ {
+	for i := 2; i <= udpAliasLimit+2; i++ {
 		if send(src, net.Port(i)) != nil {
 			t.Fatal("compatible destination opened a new socket")
 		}
@@ -219,5 +220,139 @@ func TestUDPDestinationAliasesYieldToNewFlows(t *testing.T) {
 	}
 	if send(src, 2) != nil {
 		t.Fatal("evicting a cold alias closed its shared socket")
+	}
+	expired := udpFlowKey{src, net.UDPDestination(ip, 4)}
+	h.routes.mu.Lock()
+	entry := h.routes.aliases[expired]
+	alias := entry.Value.(udpAlias)
+	alias.expires = time.Now().Add(-time.Second)
+	entry.Value = alias
+	h.routes.mu.Unlock()
+	if send(src, 4) != nil {
+		t.Fatal("the expired alias did not rejoin the existing socket")
+	}
+}
+
+func TestUDPOwnerCheckKeepsTUNReaderFree(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	ready := make(chan *udpConn, 1)
+	h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) { ready <- conn.(*udpConn) }, nil)
+	h.routes = newUDPRoutes(nil)
+	defer h.routes.close()
+	h.routes.owner = func(src, _ net.Destination) *session.SocketProcess {
+		if src.Port == 4200 {
+			close(entered)
+			<-release
+		}
+		return &session.SocketProcess{ID: 2000}
+	}
+	dst := net.UDPDestination(net.ParseAddress("192.0.2.4"), 443)
+	src := net.UDPDestination(net.ParseAddress("10.8.0.2"), 4200)
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{1}))
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("lookup did not start")
+	}
+	src.Port++
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{2}))
+	if c := awaitUDPConn(t, ready); c.src != src {
+		t.Fatal("unrelated UDP was blocked by the first lookup")
+	}
+}
+
+func TestUDPDownlinkRejectsPreviousOwnerBeforeUplink(t *testing.T) {
+	var uid atomic.Int32
+	uid.Store(2000)
+	ready := make(chan *udpConn, 1)
+	var replies int
+	h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) { ready <- conn.(*udpConn) },
+		func([]byte, net.Destination, net.Destination) error { replies++; return nil })
+	h.routes = newUDPRoutes(nil)
+	defer h.routes.close()
+	h.routes.owner = func(net.Destination, net.Destination) *session.SocketProcess {
+		return &session.SocketProcess{ID: int(uid.Load())}
+	}
+	src := net.UDPDestination(net.ParseAddress("10.8.0.2"), 4200)
+	dst := net.UDPDestination(net.ParseAddress("192.0.2.4"), 443)
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{1}))
+	old := awaitUDPConn(t, ready)
+	if _, err := old.Write([]byte{1}); err != nil || replies != 1 {
+		t.Fatal("the original app did not receive its response")
+	}
+	uid.Store(10001)
+	if _, err := old.Write([]byte{2}); err != nil || replies != 1 {
+		t.Fatal("a delayed response reached the new owner")
+	}
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{3}))
+	current := awaitUDPConn(t, ready)
+	if _, err := current.Write([]byte{4}); err != nil || replies != 2 {
+		t.Fatal("the new owner did not receive its own response")
+	}
+}
+
+func TestUDPRouteRevisionRetiresQueuedAndIdleFlows(t *testing.T) {
+	var revision atomic.Uint64
+	ready := make(chan *udpConn, 2)
+	h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) { ready <- conn.(*udpConn) }, nil)
+	h.routes = newUDPRoutes(nil)
+	defer h.routes.close()
+	h.routes.policy = func() (uint64, bool) { return revision.Load(), false }
+	src := net.UDPDestination(net.ParseAddress("10.8.0.2"), 4200)
+	dst := net.UDPDestination(net.ParseAddress("192.0.2.4"), 443)
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{1}))
+	queued := awaitUDPConn(t, ready)
+	src.Port++
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{2}))
+	idle := awaitUDPConn(t, ready)
+	revision.Add(1)
+	if mb, err := queued.ReadMultiBuffer(); err != io.EOF || len(mb) != 0 {
+		buf.ReleaseMulti(mb)
+		t.Fatal("old queued traffic escaped after the policy changed")
+	}
+	src.Port++
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{3}))
+	current := awaitUDPConn(t, ready)
+	h.routes.mu.Lock()
+	count := len(h.routes.flows)
+	h.routes.mu.Unlock()
+	if count != 1 || !idle.route.retired.Load() || !current.routeActive() {
+		t.Fatalf("expected only the new generation's flow, got %d entries", count)
+	}
+}
+
+func TestUDPQueueByteBudgetIsSharedAndReleased(t *testing.T) {
+	var budget atomic.Int64
+	left, right := newPacketQueue(2), newPacketQueue(2)
+	left.budget, right.budget = &budget, &budget
+	first, second := buf.New(), buf.New()
+	budget.Store(udpQueueBytes - int64(first.Cap()))
+	if !left.push(first) || right.push(second) {
+		t.Fatal("queues did not share the same byte budget")
+	}
+	left.moveTo(right)
+	if budget.Load() != udpQueueBytes {
+		t.Fatal("moving a packet changed the reserved bytes")
+	}
+	got, ok := right.pop()
+	if !ok || got != first || !right.push(second) {
+		t.Fatal("reading a packet did not free its reservation")
+	}
+	got.Release()
+	right.moveTo(nil)
+	if budget.Load() != udpQueueBytes-int64(buf.Size) {
+		t.Fatal("discarding a packet did not free its reservation")
+	}
+}
+
+func awaitUDPConn(t *testing.T, ready <-chan *udpConn) *udpConn {
+	t.Helper()
+	select {
+	case c := <-ready:
+		return c
+	case <-time.After(3 * time.Second):
+		t.Fatal("UDP flow was not admitted")
+		return nil
 	}
 }
