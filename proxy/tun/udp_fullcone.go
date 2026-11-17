@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -100,6 +101,10 @@ func (c *udpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	if !ok {
 		return nil, io.EOF
 	}
+	if !c.routeActive() {
+		b.Release()
+		return nil, io.EOF
+	}
 	return buf.MultiBuffer{b}, nil
 }
 
@@ -110,6 +115,9 @@ func (c *udpConn) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	defer b.Release()
+	if !c.routeActive() {
+		return 0, io.EOF
+	}
 	n := copy(p, b.Bytes())
 	if n != int(b.Len()) {
 		return 0, io.ErrShortBuffer
@@ -119,10 +127,6 @@ func (c *udpConn) Read(p []byte) (int, error) {
 
 func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for i, b := range mb {
-		if !c.canReply() {
-			buf.ReleaseMulti(mb[i:])
-			return io.ErrClosedPipe
-		}
 		dst := c.dst
 		if b.UDP != nil {
 			if b.UDP.Address.Family().IsDomain() {
@@ -131,7 +135,7 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				dst = *b.UDP
 			}
 		}
-		err := c.handler.writePacket(b.Bytes(), dst, c.src)
+		err := c.writeDatagram(b.Bytes(), dst)
 		if err != nil {
 			buf.ReleaseMulti(mb[i:])
 			return err
@@ -143,16 +147,30 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 // Write returning packets back
 func (c *udpConn) Write(p []byte) (int, error) {
-	if !c.canReply() {
-		return 0, io.ErrClosedPipe
-	}
 	// sending packets back mean sending payload with source/destination reversed
-	err := c.handler.writePacket(p, c.dst, c.src)
+	err := c.writeDatagram(p, c.dst)
 	if err != nil {
 		return 0, err
 	}
 
 	return len(p), nil
+}
+
+func (c *udpConn) writeDatagram(p []byte, peer net.Destination) error {
+	if !c.routeActive() {
+		return io.ErrClosedPipe
+	}
+	if expected := c.route.owner; expected != nil {
+		// The receiving port may have changed owners without any new uplink.
+		uid := socketUID(c.handler.routes.lookupOwner(udpFlowKey{c.src, peer}))
+		if uid < 0 || uid != socketUID(expected) {
+			return nil // drop this datagram; the association may still have other peers
+		}
+		if !c.routeActive() {
+			return io.ErrClosedPipe
+		}
+	}
+	return c.handler.writePacket(p, peer, c.src)
 }
 
 func (c *udpConn) Close() error {
@@ -193,6 +211,7 @@ type packetQueue struct {
 	limit  int
 	notify chan struct{}
 	closed bool
+	budget *atomic.Int64
 }
 
 func newPacketQueue(limit int) *packetQueue {
@@ -204,6 +223,9 @@ func (q *packetQueue) push(b *buf.Buffer) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed || len(q.items) >= q.limit {
+		return false
+	}
+	if q.budget != nil && !reserveUDPBytes(q.budget, b) {
 		return false
 	}
 	q.items = append(q.items, b)
@@ -224,6 +246,9 @@ func (q *packetQueue) pop() (*buf.Buffer, bool) {
 			q.items = q.items[1:]
 			if len(q.items) == 0 {
 				q.items = nil
+			}
+			if q.budget != nil {
+				q.budget.Add(-int64(b.Cap()))
 			}
 			q.mu.Unlock()
 			return b, true

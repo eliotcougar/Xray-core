@@ -19,11 +19,16 @@ type udpFlowKey struct {
 	src, dst net.Destination
 }
 
+type udpAlias struct {
+	key     udpFlowKey
+	conn    *udpConn
+	expires time.Time
+}
+
 type udpConeKey struct {
 	src            net.Destination
 	uid            int
 	rule, outbound string
-	revision       uint64
 	family         net.AddressFamily
 	mode           session.UDPFullConeMode
 }
@@ -40,21 +45,28 @@ type udpRouteState struct {
 
 const (
 	udpFlowLimit    = 16384
+	udpAliasLimit   = 16384
+	udpAliasTTL     = time.Minute
 	udpPendingLimit = 4096
 	udpPendingQueue = 128
+	udpQueueBytes   = 64 << 20
 )
 
 // udpRoutes is used by the TUN inbound. Embedded network stacks continue
 // using the source-only table for their own connection handlers.
 type udpRoutes struct {
-	mu      sync.Mutex
-	flows   map[udpFlowKey]*udpConn
-	cones   map[udpConeKey]*udpConn
-	aliases list.List // least recently used alias first
-	pending int
-	closed  bool
-	policy  func() (revision uint64, checkOwner bool)
-	owner   func(net.Destination, net.Destination) *session.SocketProcess
+	mu         sync.Mutex
+	flows      map[udpFlowKey]*udpConn
+	cones      map[udpConeKey]*udpConn
+	aliases    map[udpFlowKey]*list.Element
+	aliasOrder list.List // earliest expiry first
+	pending    int
+	revision   uint64
+	closed     bool
+	queued     atomic.Int64
+	policy     func() (revision uint64, checkOwner bool)
+	owner      func(net.Destination, net.Destination) *session.SocketProcess
+	owners     udpOwnerChecks
 }
 
 func newUDPRoutes(dispatcher routing.Dispatcher) *udpRoutes {
@@ -62,60 +74,74 @@ func newUDPRoutes(dispatcher routing.Dispatcher) *udpRoutes {
 	if d, ok := dispatcher.(interface{ UDPRoutePolicy() (uint64, bool) }); ok {
 		policy = d.UDPRoutePolicy
 	}
-	return &udpRoutes{
-		flows:  make(map[udpFlowKey]*udpConn),
-		cones:  make(map[udpConeKey]*udpConn),
-		policy: policy,
-		owner:  androidUDPOwner,
+	u := &udpRoutes{
+		flows:   make(map[udpFlowKey]*udpConn),
+		cones:   make(map[udpConeKey]*udpConn),
+		aliases: make(map[udpFlowKey]*list.Element),
+		policy:  policy,
+		owners:  newUDPOwnerChecks(),
 	}
+	if runtime.GOOS == "android" {
+		u.owner = androidUDPOwner
+	}
+	return u
 }
 
 func (u *udpRoutes) packet(h *udpConnectionHandler, src, dst net.Destination, b *buf.Buffer) {
-	key := udpFlowKey{src, dst}
-	revision, checkOwner := u.policy()
-	var owner *session.SocketProcess
-	// The same tuple can be reused immediately by a different app. When a
-	// route can match the owner, validate it before accepting each packet.
-	if checkOwner {
-		owner = u.owner(src, dst)
-	}
-
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if current, _ := u.policy(); revision != current {
-		// This datagram arrived while the routing policy was changing.
+	if u.closed {
 		b.Release()
 		return
 	}
+	revision, checkOwner := u.policy()
+	if revision != u.revision {
+		u.discardPendingOwnerChecks()
+		for _, c := range u.flows {
+			u.remove(c)
+		}
+		u.revision = revision
+	}
+	key := udpFlowKey{src, dst}
+	if checkOwner && u.owner != nil {
+		u.enqueueOwnerCheck(h, udpIngress{key, revision, b})
+		return
+	}
+	u.forward(h, key, b, nil)
+}
+
+// forward runs with mu held and takes ownership of b.
+func (u *udpRoutes) forward(h *udpConnectionHandler, key udpFlowKey, b *buf.Buffer, owner *session.SocketProcess) {
 	c := u.flows[key]
-	if c != nil && (c.route.revision != revision || owner != nil && socketUID(c.route.owner) != socketUID(owner)) {
+	if entry := u.aliases[key]; entry != nil {
+		alias := entry.Value.(udpAlias)
+		if time.Now().Before(alias.expires) {
+			c = alias.conn
+		} else {
+			u.removeAlias(entry)
+		}
+	}
+	if c != nil && owner != nil && socketUID(c.route.owner) != socketUID(owner) {
 		u.remove(c)
 		c = nil
 	}
 	if c == nil {
-		if u.closed || u.pending >= udpPendingLimit {
+		if len(u.flows) >= udpFlowLimit || u.pending >= udpPendingLimit {
 			b.Release()
 			return
 		}
-		if len(u.flows) >= udpFlowLimit {
-			oldest := u.aliases.Front()
-			if oldest == nil {
-				b.Release()
-				return
-			}
-			// Evict a cached decision, leaving its shared socket alive.
-			oldKey := oldest.Value.(udpFlowKey)
-			delete(u.flows[oldKey].route.aliases, oldKey.dst)
-			delete(u.flows, oldKey)
-			u.aliases.Remove(oldest)
+		queue := newPacketQueue(udpPendingQueue)
+		queue.budget = &u.queued
+		if !queue.push(b) {
+			b.Release()
+			return
 		}
-		c = &udpConn{handler: h, src: src, dst: dst, queue: newPacketQueue(udpPendingQueue),
-			route: udpRouteState{pending: true, revision: revision, owner: owner}}
+		c = &udpConn{handler: h, src: key.src, dst: key.dst, queue: queue,
+			route: udpRouteState{pending: true, revision: u.revision, owner: owner}}
 		u.flows[key] = c
 		u.pending++
-		go h.handleConnection(c, dst)
-	} else if alias := c.route.aliases[dst]; alias != nil {
-		u.aliases.MoveToBack(alias)
+		go h.handleConnection(c, key.dst)
+		return
 	}
 	if !c.queue.push(b) {
 		b.Release()
@@ -133,9 +159,6 @@ func (u *udpRoutes) track(c *udpConn, cancel context.CancelFunc) bool {
 }
 
 func androidUDPOwner(src, dst net.Destination) *session.SocketProcess {
-	if runtime.GOOS != "android" {
-		return nil
-	}
 	// FakeDNS and sniffing can replace the routed destination. Android needs
 	// the tuple as it appeared on the VPN interface.
 	id, name, path, err := net.FindProcess("udp", src.Address.String(), uint16(src.Port), dst.Address.String(), uint16(dst.Port))
@@ -153,10 +176,10 @@ func (c *udpConn) socketOwner() *session.SocketProcess {
 	if c.route.owner != nil {
 		return c.route.owner
 	}
-	return c.handler.routes.owner(c.src, c.dst)
+	return c.handler.routes.lookupOwner(udpFlowKey{c.src, c.dst})
 }
 
-func (c *udpConn) canReply() bool {
+func (c *udpConn) routeActive() bool {
 	if routes := c.handler.routes; routes != nil {
 		revision, _ := routes.policy()
 		return c.route.revision == revision && !c.route.retired.Load()
@@ -197,7 +220,7 @@ func (u *udpRoutes) bind(c *udpConn, ctx context.Context, rule string, mode sess
 	if mode == session.UDPFullConeNone || out.Target != out.OriginalTarget {
 		return true
 	}
-	cone := udpConeKey{src: c.src, rule: rule, outbound: out.Tag, revision: revision,
+	cone := udpConeKey{src: c.src, rule: rule, outbound: out.Tag,
 		family: out.Target.Address.Family(), mode: mode}
 	if owner := session.InboundFromContext(ctx).Process; owner != nil {
 		cone.uid = socketUID(owner)
@@ -207,16 +230,36 @@ func (u *udpRoutes) bind(c *udpConn, ctx context.Context, rule string, mode sess
 	}
 	if active := u.cones[cone]; active != nil {
 		c.queue.moveTo(active.queue)
-		u.flows[key] = active
-		if active.route.aliases == nil {
-			active.route.aliases = make(map[net.Destination]*list.Element)
-		}
-		active.route.aliases[c.dst] = u.aliases.PushBack(key)
+		delete(u.flows, key)
+		u.addAlias(key, active)
 		return false
 	}
 	c.route.cone = cone
 	u.cones[cone] = c
 	return true
+}
+
+func (u *udpRoutes) addAlias(key udpFlowKey, conn *udpConn) {
+	now := time.Now()
+	for entry := u.aliasOrder.Front(); entry != nil; entry = u.aliasOrder.Front() {
+		if len(u.aliases) < udpAliasLimit && now.Before(entry.Value.(udpAlias).expires) {
+			break
+		}
+		u.removeAlias(entry)
+	}
+	entry := u.aliasOrder.PushBack(udpAlias{key, conn, now.Add(udpAliasTTL)})
+	u.aliases[key] = entry
+	if conn.route.aliases == nil {
+		conn.route.aliases = make(map[net.Destination]*list.Element)
+	}
+	conn.route.aliases[key.dst] = entry
+}
+
+func (u *udpRoutes) removeAlias(entry *list.Element) {
+	alias := entry.Value.(udpAlias)
+	delete(u.aliases, alias.key)
+	delete(alias.conn.route.aliases, alias.key.dst)
+	u.aliasOrder.Remove(entry)
 }
 
 func (u *udpRoutes) finish(c *udpConn) {
@@ -232,9 +275,8 @@ func (u *udpRoutes) remove(c *udpConn) {
 	}
 	c.route.retired.Store(true)
 	delete(u.flows, key)
-	for dst, alias := range c.route.aliases {
-		delete(u.flows, udpFlowKey{c.src, dst})
-		u.aliases.Remove(alias)
+	for _, alias := range c.route.aliases {
+		u.removeAlias(alias)
 	}
 	c.route.aliases = nil
 	if u.cones[c.route.cone] == c {
@@ -252,7 +294,11 @@ func (u *udpRoutes) remove(c *udpConn) {
 func (u *udpRoutes) close() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.closed {
+		return
+	}
 	u.closed = true
+	u.closeOwnerChecks()
 	for _, c := range u.flows {
 		u.remove(c)
 	}
@@ -305,6 +351,9 @@ func (q *packetQueue) moveTo(to *packetQueue) {
 	}
 	q.mu.Unlock()
 	for _, packet := range packets {
+		if q.budget != nil {
+			q.budget.Add(-int64(packet.Cap()))
+		}
 		if to == nil || !to.push(packet) {
 			packet.Release()
 		}
