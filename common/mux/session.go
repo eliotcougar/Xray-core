@@ -2,8 +2,6 @@ package mux
 
 import (
 	"context"
-	"io"
-	"runtime"
 	"sync"
 	"time"
 
@@ -84,6 +82,12 @@ func (m *SessionManager) Add(s *Session) bool {
 
 	m.count++
 	m.sessions[s.ID] = s
+	if x := s.XUDP; x != nil {
+		XUDPManager.Lock()
+		x.Mux = s
+		x.Status = Active
+		XUDPManager.Unlock()
+	}
 	return true
 }
 
@@ -179,23 +183,22 @@ func (s *Session) Close(locked bool) error {
 	}
 	s.closed = true
 	if s.done != nil {
-		s.done.Close()
+		if s.XUDP != nil {
+			s.input.(*pipe.Reader).Detach(s.done)
+		} else {
+			s.done.Close()
+		}
 	}
 	if s.XUDP == nil {
 		common.Interrupt(s.input)
 		common.Close(s.output)
 	} else {
-		// Stop existing handle(), then trigger writer.Close().
-		// Note that s.output may be dispatcher.SizeStatWriter.
-		s.input.(*pipe.Reader).ReturnAnError(io.EOF)
-		runtime.Gosched()
-		// If the error set by ReturnAnError still exists, clear it.
-		s.input.(*pipe.Reader).Recover()
+		// Closing done detaches this consumer from the shared downlink pipe.
 		XUDPManager.Lock()
-		if s.XUDP.Status == Active {
+		if s.XUDP.Mux == s && s.XUDP.Status == Active {
 			s.XUDP.Expire = time.Now().Add(time.Minute)
-			s.XUDP.Status = Expiring
-			errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
+			s.XUDP.Status = Detached
+			errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.key.id)
 		}
 		XUDPManager.Unlock()
 	}
@@ -211,17 +214,27 @@ func (s *Session) NewReader(reader *buf.BufferedReader, dest *net.Destination) b
 	return NewPacketReader(reader, dest)
 }
 
+type xudpStatus uint8
+
 const (
-	Initializing = 0
-	Active       = 1
-	Expiring     = 2
+	Initializing xudpStatus = iota
+	Active
+	Detached
+	Resuming
 )
 
+type xudpKey struct {
+	id      [8]byte
+	target  net.Destination
+	inbound string
+	user    *protocol.MemoryUser
+}
+
 type XUDP struct {
-	GlobalID [8]byte
-	Status   uint64
-	Expire   time.Time
-	Mux      *Session
+	key    xudpKey
+	Status xudpStatus
+	Expire time.Time
+	Mux    *Session
 }
 
 func (x *XUDP) Interrupt() {
@@ -231,21 +244,43 @@ func (x *XUDP) Interrupt() {
 
 var XUDPManager struct {
 	sync.Mutex
-	Map map[[8]byte]*XUDP
+	Map map[xudpKey]*XUDP
+}
+
+func beginXUDP(key xudpKey, now time.Time) (*XUDP, *Session) {
+	XUDPManager.Lock()
+	x := XUDPManager.Map[key]
+	if x == nil || x.Status == Detached && !now.Before(x.Expire) {
+		fresh := &XUDP{key: key}
+		XUDPManager.Map[key] = fresh
+		XUDPManager.Unlock()
+		if x != nil {
+			x.Interrupt()
+		}
+		return fresh, nil
+	}
+	if x.Status == Initializing || x.Status == Resuming {
+		XUDPManager.Unlock()
+		return nil, nil
+	}
+	x.Status = Resuming
+	previous := x.Mux
+	XUDPManager.Unlock()
+	return x, previous
 }
 
 func init() {
-	XUDPManager.Map = make(map[[8]byte]*XUDP)
+	XUDPManager.Map = make(map[xudpKey]*XUDP)
 	go func() {
 		for {
 			time.Sleep(time.Minute)
 			now := time.Now()
 			XUDPManager.Lock()
 			for id, x := range XUDPManager.Map {
-				if x.Status == Expiring && now.After(x.Expire) {
+				if x.Status == Detached && !now.Before(x.Expire) {
 					x.Interrupt()
 					delete(XUDPManager.Map, id)
-					errors.LogDebug(context.Background(), "XUDP del ", id)
+					errors.LogDebug(context.Background(), "XUDP del ", id.id)
 				}
 			}
 			XUDPManager.Unlock()

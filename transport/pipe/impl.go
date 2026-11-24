@@ -75,9 +75,14 @@ func (p *pipe) getState(forRead bool) error {
 	}
 }
 
-func (p *pipe) readMultiBufferInternal() (buf.MultiBuffer, error) {
+func (p *pipe) readMultiBufferInternal(stop <-chan struct{}) (buf.MultiBuffer, error) {
 	p.Lock()
 	defer p.Unlock()
+	select {
+	case <-stop:
+		return nil, io.EOF
+	default:
+	}
 
 	if err := p.getState(true); err != nil {
 		return nil, err
@@ -88,9 +93,9 @@ func (p *pipe) readMultiBufferInternal() (buf.MultiBuffer, error) {
 	return data, nil
 }
 
-func (p *pipe) ReadMultiBuffer() (buf.MultiBuffer, error) {
+func (p *pipe) readMultiBuffer(stop <-chan struct{}) (buf.MultiBuffer, error) {
 	for {
-		data, err := p.readMultiBufferInternal()
+		data, err := p.readMultiBufferInternal(stop)
 		if data != nil || err != nil {
 			p.writeSignal.Signal()
 			return data, err
@@ -99,6 +104,8 @@ func (p *pipe) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		select {
 		case <-p.readSignal.Wait():
 		case <-p.done.Wait():
+		case <-stop:
+			return nil, io.EOF
 		case err = <-p.errChan:
 			return nil, err
 		}
@@ -110,7 +117,7 @@ func (p *pipe) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) 
 	defer timer.Stop()
 
 	for {
-		data, err := p.readMultiBufferInternal()
+		data, err := p.readMultiBufferInternal(nil)
 		if data != nil || err != nil {
 			p.writeSignal.Signal()
 			return data, err
