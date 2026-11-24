@@ -8,8 +8,8 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/signal/pubsub"
 	"github.com/xtls/xray-core/features/dns"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type CachedNameserver interface {
@@ -79,13 +79,42 @@ type result struct {
 	error
 }
 
+type queryReplyKey struct{}
+
+type queryReplies struct {
+	ipv4, ipv6 chan *IPRecord
+}
+
+// The transport's attempt context owns the reply, even if a replacement
+// query has already started for the same name and address family.
+func deliverQueryReply(ctx context.Context, family dnsmessage.Type, record *IPRecord) {
+	replies, _ := ctx.Value(queryReplyKey{}).(queryReplies)
+	var reply chan *IPRecord
+	switch family {
+	case dnsmessage.TypeA:
+		reply = replies.ipv4
+	case dnsmessage.TypeAAAA:
+		reply = replies.ipv6
+	}
+	select {
+	case reply <- record:
+	default:
+	}
+}
+
 func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) result {
-	sub4, sub6 := s.getCacheController().registerSubscribers(fqdn, option)
-	defer closeSubscribers(sub4, sub6)
+	var replies queryReplies
+	if option.IPv4Enable {
+		replies.ipv4 = make(chan *IPRecord, 1)
+	}
+	if option.IPv6Enable {
+		replies.ipv6 = make(chan *IPRecord, 1)
+	}
+	ctx = context.WithValue(ctx, queryReplyKey{}, replies)
 
 	noResponseErrCh := make(chan error, 2)
-	onEvent := func(sub *pubsub.Subscriber) (*IPRecord, error) {
-		if sub == nil {
+	onEvent := func(reply <-chan *IPRecord) (*IPRecord, error) {
+		if reply == nil {
 			return nil, nil
 		}
 		select {
@@ -93,17 +122,16 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 			return nil, ctx.Err()
 		case err := <-noResponseErrCh:
 			return nil, err
-		case msg := <-sub.Wait():
-			sub.Close()
-			return msg.(*IPRecord), nil // should panic
+		case record := <-reply:
+			return record, nil
 		}
 	}
 
 	start := time.Now()
 	s.sendQuery(ctx, noResponseErrCh, fqdn, option)
 
-	rec4, err4 := onEvent(sub4)
-	rec6, err6 := onEvent(sub6)
+	rec4, err4 := onEvent(replies.ipv4)
+	rec6, err6 := onEvent(replies.ipv6)
 
 	var errs []error
 	if err4 != nil {

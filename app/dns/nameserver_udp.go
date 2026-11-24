@@ -114,6 +114,9 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
 		errors.LogErrorInner(ctx, err, s.Name(), " cannot find the pending request")
 		return
 	}
+	if req.ctx.Err() != nil {
+		return
+	}
 
 	// if truncated, retry with EDNS0 option(udp payload size: 1350)
 	if ipRec.RawHeader.Truncated {
@@ -136,7 +139,7 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
 		}
 	}
 
-	s.cacheController.updateRecord(&req.dnsRequest, ipRec)
+	s.cacheController.updateRecord(req.ctx, &req.dnsRequest, ipRec)
 }
 
 func (s *ClassicNameServer) newReqID() uint16 {
