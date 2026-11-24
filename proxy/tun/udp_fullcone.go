@@ -97,12 +97,8 @@ type udpConn struct {
 }
 
 func (c *udpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	b, ok := c.queue.pop()
+	b, ok := c.readPacket()
 	if !ok {
-		return nil, io.EOF
-	}
-	if !c.routeActive() {
-		b.Release()
 		return nil, io.EOF
 	}
 	return buf.MultiBuffer{b}, nil
@@ -110,14 +106,11 @@ func (c *udpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 // Read packets from the connection
 func (c *udpConn) Read(p []byte) (int, error) {
-	b, ok := c.queue.pop()
+	b, ok := c.readPacket()
 	if !ok {
 		return 0, io.EOF
 	}
 	defer b.Release()
-	if !c.routeActive() {
-		return 0, io.EOF
-	}
 	n := copy(p, b.Bytes())
 	if n != int(b.Len()) {
 		return 0, io.ErrShortBuffer

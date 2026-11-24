@@ -187,6 +187,54 @@ func (c *udpConn) routeActive() bool {
 	return true
 }
 
+func (c *udpConn) readPacket() (*buf.Buffer, bool) {
+	routes := c.handler.routes
+	if routes == nil {
+		return c.queue.pop()
+	}
+	for {
+		b, ok := c.queue.pop()
+		if !ok {
+			return nil, false
+		}
+		active, permitted := routes.packetBelongsTo(c, b.UDP)
+		if permitted {
+			if uid := socketUID(c.route.owner); uid >= 0 {
+				// A queued datagram can outlive the original Android socket.
+				// Keep the platform lookup outside the route table lock.
+				current := socketUID(routes.lookupOwner(udpFlowKey{c.src, *b.UDP}))
+				active, permitted = routes.packetBelongsTo(c, b.UDP)
+				permitted = permitted && current == uid
+			}
+			if permitted {
+				return b, true
+			}
+		}
+		b.Release()
+		if !active {
+			return nil, false
+		}
+	}
+}
+
+func (u *udpRoutes) packetBelongsTo(c *udpConn, destination *net.Destination) (active, permitted bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !c.routeActive() || u.flows[udpFlowKey{c.src, c.dst}] != c {
+		return false, false
+	}
+	if c.route.pending || destination == nil {
+		return true, false
+	}
+	if *destination == c.dst {
+		return true, true
+	}
+	if entry := c.route.aliases[*destination]; entry != nil {
+		return true, time.Now().Before(entry.Value.(udpAlias).expires)
+	}
+	return true, false
+}
+
 func (c *udpConn) routeDispatch(ctx context.Context) *session.TUNUDPDispatch {
 	count := 0
 	return &session.TUNUDPDispatch{
