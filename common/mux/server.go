@@ -112,13 +112,26 @@ func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.
 
 func handle(ctx context.Context, s *Session, output buf.Writer) {
 	writer := NewResponseWriter(s.ID, output, s.transferType)
-	if err := buf.Copy(s.input, writer); err != nil {
+	reader := s.input
+	if s.XUDP != nil {
+		reader = xudpDownlink{s.input.(*pipe.Reader), s.done.Wait()}
+	}
+	if err := buf.Copy(reader, writer); err != nil {
 		errors.LogInfoInner(ctx, err, "session ", s.ID, " ends.")
 		writer.hasError = true
 	}
 
 	writer.Close()
 	s.Close(false)
+}
+
+type xudpDownlink struct {
+	pipe *pipe.Reader
+	stop <-chan struct{}
+}
+
+func (r xudpDownlink) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	return r.pipe.ReadMultiBufferUntil(r.stop)
 }
 
 func (w *ServerWorker) monitor() {
@@ -199,28 +212,30 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		if err != nil {
 			return err
 		}
-		XUDPManager.Lock()
-		x := XUDPManager.Map[meta.GlobalID]
+		// Resume only for the same initial target and authenticated inbound.
+		// Per-packet addresses still work within a single association.
+		key := xudpKey{id: meta.GlobalID, target: meta.Target}
+		if inbound := session.InboundFromContext(ctx); inbound != nil {
+			key.inbound, key.user = inbound.Tag, inbound.User
+		}
+		x, previous := beginXUDP(key, time.Now())
 		if x == nil {
-			x = &XUDP{GlobalID: meta.GlobalID}
-			XUDPManager.Map[meta.GlobalID] = x
-			XUDPManager.Unlock()
-		} else {
-			if x.Status == Initializing { // nearly impossible
-				XUDPManager.Unlock()
-				errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
-				// It's not a good idea to return an err here, so just let client wait.
-				// Client will receive an End frame after sending a Keep frame.
-				return nil
-			}
-			x.Status = Initializing
-			XUDPManager.Unlock()
-			x.Mux.Close(false) // detach from previous Mux
+			buf.ReleaseMulti(mb)
+			errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
+			// The client receives an End frame if it sends a Keep frame.
+			return nil
+		}
+		var input buf.Reader
+		var output buf.Writer
+		if previous != nil {
+			previous.Close(false) // detach from previous Mux
+			input, output = previous.input, previous.output
 			b := buf.New()
 			b.Write(mb[0].Bytes())
 			b.UDP = mb[0].UDP
-			if err = x.Mux.output.WriteMultiBuffer(mb); err != nil {
-				x.Interrupt()
+			if err = output.WriteMultiBuffer(mb); err != nil {
+				common.Interrupt(input)
+				common.Close(output)
 				mb = buf.MultiBuffer{b}
 			} else {
 				b.Release()
@@ -233,33 +248,35 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			// Actually, it won't return an error in Xray-core's implementations.
 			link, err := w.dispatcher.Dispatch(ctx, meta.Target)
 			if err != nil {
+				buf.ReleaseMulti(mb)
 				XUDPManager.Lock()
-				delete(XUDPManager.Map, x.GlobalID)
+				delete(XUDPManager.Map, key)
 				XUDPManager.Unlock()
 				err = errors.New("XUDP new ", meta.GlobalID).Base(errors.New("failed to dispatch request to ", meta.Target).Base(err))
 				return err // it will break the whole Mux connection
 			}
 			link.Writer.WriteMultiBuffer(mb) // it's meaningless to test a new pipe
-			x.Mux = &Session{
-				input:  link.Reader,
-				output: link.Writer,
-			}
+			input, output = link.Reader, link.Writer
 			errors.LogInfoInner(ctx, err, "XUDP new ", meta.GlobalID)
 		}
-		x.Mux = &Session{
-			input:        x.Mux.input,
-			output:       x.Mux.output,
+		s := &Session{
+			input:        input,
+			output:       output,
 			parent:       w.sessionManager,
 			ID:           meta.SessionID,
 			transferType: protocol.TransferTypePacket,
+			done:         done.New(),
 			XUDP:         x,
 		}
-		x.Status = Active
-		if !w.sessionManager.Add(x.Mux) {
-			x.Mux.Close(false)
+		if !w.sessionManager.Add(s) {
+			common.Interrupt(input)
+			common.Close(output)
+			XUDPManager.Lock()
+			delete(XUDPManager.Map, key)
+			XUDPManager.Unlock()
 			return errors.New("failed to add new session")
 		}
-		go handle(ctx, x.Mux, w.link.Writer)
+		go handle(ctx, s, w.link.Writer)
 		return nil
 	}
 
