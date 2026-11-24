@@ -204,7 +204,7 @@ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- e
 				}
 				return
 			}
-			s.cacheController.updateRecord(r, rec)
+			s.cacheController.updateRecord(dnsCtx, r, rec)
 		}(req)
 	}
 }

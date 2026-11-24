@@ -2,16 +2,13 @@ package dns
 
 import (
 	"context"
-	go_errors "errors"
 	"runtime"
 	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/signal/pubsub"
 	"github.com/xtls/xray-core/common/task"
-	dns_feature "github.com/xtls/xray-core/features/dns"
 
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sync/singleflight"
@@ -34,7 +31,6 @@ type CacheController struct {
 	dirtyips map[string]*record
 
 	sync.RWMutex
-	pub           *pubsub.Service
 	cacheCleanup  *task.Periodic
 	highWatermark int
 	requestGroup  singleflight.Group
@@ -47,7 +43,6 @@ func NewCacheController(name string, disableCache bool, serveStale bool, serveEx
 		serveStale:      serveStale,
 		serveExpiredTTL: -int32(serveExpiredTTL),
 		ips:             make(map[string]*record),
-		pub:             pubsub.NewService(),
 	}
 
 	c.cacheCleanup = &task.Periodic{
@@ -246,22 +241,23 @@ func (c *CacheController) flush(batch []migrationEntry) {
 	}
 }
 
-func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
+func (c *CacheController) updateRecord(ctx context.Context, req *dnsRequest, rep *IPRecord) {
+	if ctx.Err() != nil {
+		return
+	}
 	rtt := time.Since(req.start)
 
-	switch req.reqType {
-	case dnsmessage.TypeA:
-		c.pub.Publish(req.domain+"4", rep)
-	case dnsmessage.TypeAAAA:
-		c.pub.Publish(req.domain+"6", rep)
-	}
-
 	if c.disableCache {
+		deliverQueryReply(ctx, req.reqType, rep)
 		errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt)
 		return
 	}
 
 	c.Lock()
+	if ctx.Err() != nil {
+		c.Unlock()
+		return
+	}
 	lockWait := time.Since(req.start) - rtt
 
 	newRec := &record{}
@@ -271,39 +267,27 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 		dirtyRec = c.dirtyips[req.domain]
 	}
 
-	var pubRecord *IPRecord
-	var pubSuffix string
-
 	switch req.reqType {
 	case dnsmessage.TypeA:
 		newRec.A = rep
 		if oldRec != nil && oldRec.AAAA != nil {
 			newRec.AAAA = oldRec.AAAA
-			pubRecord = oldRec.AAAA
 		} else if dirtyRec != nil && dirtyRec.AAAA != nil {
-			pubRecord = dirtyRec.AAAA
+			newRec.AAAA = dirtyRec.AAAA
 		}
-		pubSuffix = "6"
 	case dnsmessage.TypeAAAA:
 		newRec.AAAA = rep
 		if oldRec != nil && oldRec.A != nil {
 			newRec.A = oldRec.A
-			pubRecord = oldRec.A
 		} else if dirtyRec != nil && dirtyRec.A != nil {
-			pubRecord = dirtyRec.A
+			newRec.A = dirtyRec.A
 		}
-		pubSuffix = "4"
 	}
 
 	c.ips[req.domain] = newRec
 	c.Unlock()
 
-	if pubRecord != nil {
-		_, ttl, err := pubRecord.getIPs()
-		if ttl > 0 && !go_errors.Is(err, errRecordNotFound) {
-			c.pub.Publish(req.domain+pubSuffix, pubRecord)
-		}
-	}
+	deliverQueryReply(ctx, req.reqType, rep)
 
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
 
@@ -321,24 +305,4 @@ func (c *CacheController) findRecords(domain string) *record {
 		rec = c.dirtyips[domain]
 	}
 	return rec
-}
-
-func (c *CacheController) registerSubscribers(domain string, option dns_feature.IPOption) (sub4 *pubsub.Subscriber, sub6 *pubsub.Subscriber) {
-	// ipv4 and ipv6 belong to different subscription groups
-	if option.IPv4Enable {
-		sub4 = c.pub.Subscribe(domain + "4")
-	}
-	if option.IPv6Enable {
-		sub6 = c.pub.Subscribe(domain + "6")
-	}
-	return
-}
-
-func closeSubscribers(sub4 *pubsub.Subscriber, sub6 *pubsub.Subscriber) {
-	if sub4 != nil {
-		sub4.Close()
-	}
-	if sub6 != nil {
-		sub6.Close()
-	}
 }

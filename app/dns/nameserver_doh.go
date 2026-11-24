@@ -218,7 +218,7 @@ func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				}
 				return
 			}
-			s.cacheController.updateRecord(r, rec)
+			s.cacheController.updateRecord(dnsCtx, r, rec)
 		}(req)
 	}
 }
