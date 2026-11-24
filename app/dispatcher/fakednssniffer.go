@@ -12,6 +12,20 @@ import (
 	"github.com/xtls/xray-core/features/dns"
 )
 
+// unresolvedFakeDNS is checked after metadata and payload sniffing finish.
+func unresolvedFakeDNS(feature dns.FakeDNSEngine, request session.SniffingRequest, address net.Address) bool {
+	engine, ok := feature.(dns.FakeDNSEngineRev0)
+	if !request.Enabled || !ok || address == nil || !address.Family().IsIP() {
+		return false
+	}
+	for _, protocol := range request.OverrideDestinationForProtocol {
+		if protocol == "fakedns" || protocol == "fakedns+others" {
+			return engine.IsIPInIPPool(address)
+		}
+	}
+	return false
+}
+
 // newFakeDNSSniffer Creates a Fake DNS metadata sniffer
 func newFakeDNSSniffer(ctx context.Context) (protocolSnifferWithMetadata, error) {
 	var fakeDNSEngine dns.FakeDNSEngine
