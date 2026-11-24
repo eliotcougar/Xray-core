@@ -441,6 +441,13 @@ func sniffer(ctx context.Context, cache func(*buf.Buffer, time.Duration) error, 
 }
 
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+	if content := session.ContentFromContext(ctx); content != nil &&
+		unresolvedFakeDNS(d.fdns, content.SniffingRequest, destination.Address) {
+		errors.LogWarning(ctx, "FakeDNS could not recover a domain for ", destination)
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
+		return
+	}
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 
