@@ -292,6 +292,82 @@ func TestUDPDownlinkRejectsPreviousOwnerBeforeUplink(t *testing.T) {
 	}
 }
 
+func TestUDPDequeueSkipsExpiredAliasAndReassignedSocket(t *testing.T) {
+	bound := make(chan *udpConn, 1)
+	var h *udpConnectionHandler
+	h = newUdpConnectionHandler(func(conn net.Conn, dst net.Destination) {
+		c := conn.(*udpConn)
+		ctx := session.ContextWithInbound(t.Context(), &session.Inbound{Process: c.route.owner})
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dst, OriginalTarget: dst, Tag: "direct"}})
+		if !h.routes.bind(c, ctx, "direct", session.UDPFullConeNative) {
+			c = nil
+		}
+		bound <- c
+	}, nil)
+	h.routes = newUDPRoutes(nil)
+	t.Cleanup(h.routes.close)
+	var reusedUID atomic.Int32
+	reusedUID.Store(2000)
+	h.routes.owner = func(_, dst net.Destination) *session.SocketProcess {
+		if dst.Port == 3 {
+			return &session.SocketProcess{ID: int(reusedUID.Load())}
+		}
+		return &session.SocketProcess{ID: 2000}
+	}
+	src := net.UDPDestination(net.ParseAddress("10.8.0.2"), 4200)
+	dst := net.UDPDestination(net.ParseAddress("192.0.2.4"), 1)
+	h.HandlePacket(src, dst, buf.FromBytes([]byte{1}))
+	conn := awaitUDPConn(t, bound)
+	if conn == nil {
+		t.Fatal("the initial destination was not admitted")
+	}
+	for _, port := range []net.Port{2, 3} {
+		dst.Port = port
+		h.HandlePacket(src, dst, buf.FromBytes([]byte{byte(port)}))
+		if awaitUDPConn(t, bound) != nil {
+			t.Fatal("a destination on the same route failed to join the shared UDP flow")
+		}
+	}
+	dst.Port = 2
+	h.routes.mu.Lock()
+	entry := conn.route.aliases[dst]
+	if entry == nil {
+		h.routes.mu.Unlock()
+		t.Fatal("the second destination was not registered as an alias")
+	}
+	alias := entry.Value.(udpAlias)
+	alias.expires = time.Now().Add(-time.Second)
+	entry.Value = alias
+	h.routes.mu.Unlock()
+	reusedUID.Store(10001)
+
+	last := buf.FromBytes([]byte{4})
+	peer := conn.dst
+	last.UDP = &peer
+	if !conn.queue.push(last) {
+		last.Release()
+		t.Fatal("could not queue a packet for the still-valid destination")
+	}
+	got := make(chan []byte, 1)
+	go func() {
+		first := make([]byte, 1)
+		n, _ := conn.Read(first)
+		mb, _ := conn.ReadMultiBuffer()
+		defer buf.ReleaseMulti(mb)
+		if n == 1 && len(mb) == 1 {
+			got <- []byte{first[0], mb[0].Byte(0)}
+		}
+	}()
+	select {
+	case bytes := <-got:
+		if bytes[0] != 1 || bytes[1] != 4 {
+			t.Fatalf("dequeued stale destination or ownership: %v", bytes)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the valid destination did not receive its queued packets")
+	}
+}
+
 func TestUDPRouteRevisionRetiresQueuedAndIdleFlows(t *testing.T) {
 	var revision atomic.Uint64
 	ready := make(chan *udpConn, 2)
