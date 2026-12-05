@@ -248,9 +248,12 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 
 				conn, err := tr.DialEarly(ctx, udpAddr, tlsCfg, cfg)
 				if err != nil {
+					// pktConn first: tr.Close() waits for the read from it to return, which with dialerProxy has no deadline
+					pktConn.Close()
+					tr.Close()
 					return nil, err
 				}
-				context.AfterFunc(conn.Context(), func() { tr.Close(); pktConn.Close() })
+				context.AfterFunc(conn.Context(), func() { pktConn.Close(); tr.Close() })
 
 				switch quicParams.Congestion {
 				case "reno":
@@ -300,7 +303,6 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 			Transport: transport,
 		},
 		httpVersion:    httpVersion,
-		uploadRawPool:  &sync.Pool{},
 		dialUploadConn: dialContext,
 	}
 
@@ -433,6 +435,11 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			}
 		},
 	}
+	closeOnError := func() {
+		common.Close(conn.writer)
+		common.Close(conn.reader)
+		conn.onClose()
+	}
 
 	var err error
 	if mode == "stream-one" {
@@ -441,7 +448,8 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			xmuxClient.LeftRequests.Add(-1)
 		}
 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, false)
-		if err != nil { // browser dialer only
+		if err != nil {
+			closeOnError()
 			return nil, err
 		}
 		return stat.Connection(&conn), nil
@@ -450,7 +458,8 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			xmuxClient2.LeftRequests.Add(-1)
 		}
 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient2.OpenStream(ctx, requestURL2.String(), sessionId, nil, false)
-		if err != nil { // browser dialer only
+		if err != nil {
+			closeOnError()
 			return nil, err
 		}
 	}
@@ -459,7 +468,8 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			xmuxClient.LeftRequests.Add(-1)
 		}
 		_, _, _, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, true)
-		if err != nil { // browser dialer only
+		if err != nil {
+			closeOnError()
 			return nil, err
 		}
 		return stat.Connection(&conn), nil
@@ -484,17 +494,28 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		maxUploadSize,
 	}
 
+	// The packet writer can still prepare a POST after splitConn.Close releases
+	// the stream. Keep its initial client alive until the writer rotates or exits.
+	if xmuxClient != nil {
+		xmuxClient.addRequest()
+	}
 	go func() {
 		var seq int64
 		var lastWrite time.Time
 
 		dynamicHTTPClient := httpClient
 		dynamicXmuxClient := xmuxClient
-		defer func() {
-			if dynamicXmuxClient != nil && dynamicXmuxClient != xmuxClient {
+		releaseUploadClient := func() {
+			if dynamicXmuxClient == nil {
+				return
+			}
+			if dynamicXmuxClient == xmuxClient {
+				dynamicXmuxClient.doneRequest()
+			} else {
 				dynamicXmuxClient.DoneRunning()
 			}
-		}()
+		}
+		defer releaseUploadClient()
 		for {
 			// by offloading the uploads into a buffered pipe, multiple conn.Write
 			// calls get automatically batched together into larger POST requests.
@@ -531,11 +552,8 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 
 				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
 					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
-					previousXmuxClient := dynamicXmuxClient
+					releaseUploadClient()
 					dynamicHTTPClient, dynamicXmuxClient = getHTTPClient(ctx, dest, streamSettings)
-					if previousXmuxClient != xmuxClient {
-						previousXmuxClient.DoneRunning()
-					}
 				}
 
 				// A rotated upload client can outlive its pool entry while this POST
