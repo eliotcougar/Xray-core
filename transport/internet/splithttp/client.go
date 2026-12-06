@@ -35,9 +35,35 @@ type DefaultDialerClient struct {
 	client          *http.Client
 	closed          atomic.Bool
 	httpVersion     string
-	// pool of net.Conn, created using dialUploadConn
-	uploadRawPool  *sync.Pool
-	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
+	uploadMu        sync.Mutex
+	idleUploads     []*H1Conn
+	dialUploadConn  func(ctxInner context.Context) (net.Conn, error)
+}
+
+func (c *DefaultDialerClient) takeIdleUpload() *H1Conn {
+	c.uploadMu.Lock()
+	defer c.uploadMu.Unlock()
+	last := len(c.idleUploads) - 1
+	if last < 0 {
+		return nil
+	}
+	conn := c.idleUploads[last]
+	c.idleUploads[last] = nil
+	c.idleUploads = c.idleUploads[:last]
+	return conn
+}
+
+func (c *DefaultDialerClient) putIdleUpload(conn *H1Conn) {
+	c.uploadMu.Lock()
+	// Match net/http's default total idle pool limit.
+	const maxIdleUploads = 100
+	if len(c.idleUploads) == maxIdleUploads {
+		c.uploadMu.Unlock()
+		conn.Close()
+		return
+	}
+	c.idleUploads = append(c.idleUploads, conn)
+	c.uploadMu.Unlock()
 }
 
 func (c *DefaultDialerClient) IsClosed() bool {
@@ -128,33 +154,32 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 		requestBuff.Grow(512 + int(req.ContentLength))
 		common.Must(req.Write(requestBuff))
 
-		var uploadConn any
 		var h1UploadConn *H1Conn
 
 		for {
-			uploadConn = c.uploadRawPool.Get()
-			newConnection := uploadConn == nil
+			h1UploadConn = c.takeIdleUpload()
+			newConnection := h1UploadConn == nil
 			if newConnection {
 				newConn, err := c.dialUploadConn(context.WithoutCancel(ctx))
 				if err != nil {
 					return err
 				}
 				h1UploadConn = NewH1Conn(newConn)
-				uploadConn = h1UploadConn
 			} else {
-				h1UploadConn = uploadConn.(*H1Conn)
 
 				// TODO: Replace 0 here with a config value later
 				// Or add some other condition for optimization purposes
 				if h1UploadConn.UnreadedResponsesCount > 0 {
 					resp, err := http.ReadResponse(h1UploadConn.RespBufReader, req)
 					if err != nil {
+						h1UploadConn.Close()
 						c.closed.Store(true)
 						return fmt.Errorf("error while reading response: %s", err.Error())
 					}
 					io.Copy(io.Discard, resp.Body)
-					defer resp.Body.Close()
+					resp.Body.Close()
 					if resp.StatusCode != 200 {
+						h1UploadConn.Close()
 						return fmt.Errorf("got non-200 error response code: %d", resp.StatusCode)
 					}
 				}
@@ -167,18 +192,27 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			// the connection has been closed in the meantime.
 			if err == nil {
 				break
-			} else if newConnection {
+			}
+			h1UploadConn.Close()
+			if newConnection {
 				return err
 			}
 		}
 
-		c.uploadRawPool.Put(uploadConn)
+		c.putIdleUpload(h1UploadConn)
 	}
 
 	return nil
 }
 
 func (c *DefaultDialerClient) Close() error {
+	c.uploadMu.Lock()
+	idleUploads := c.idleUploads
+	c.idleUploads = nil
+	c.uploadMu.Unlock()
+	for _, conn := range idleUploads {
+		conn.Close()
+	}
 	transport := c.client.Transport
 	if h3Transport, ok := transport.(*http3.Transport); ok {
 		return h3Transport.Close()
