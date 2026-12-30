@@ -63,3 +63,13 @@ func TestObservationSnapshotsConcurrentWithProbeUpdates(t *testing.T) {
 	}()
 	workers.Wait()
 }
+
+func TestRestoreAfterStartRejected(t *testing.T) {
+	o := new(Observer)
+	if err := o.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.RestoreObservation(nil, nil); err == nil {
+		t.Fatal("live observations could be overwritten by a stale snapshot")
+	}
+}
