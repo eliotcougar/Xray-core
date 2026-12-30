@@ -37,44 +37,43 @@ func (*retirementTestClient) PostPacket(context.Context, string, string, string,
 	panic("unexpected network operation")
 }
 
-func retirementTestPool(t *testing.T) (net.Destination, *internet.MemoryStreamConfig, *XmuxManager) {
+func retirementTestPool(t *testing.T) (*dialer, net.Destination, *internet.MemoryStreamConfig, *XmuxManager) {
 	t.Helper()
 	dest := net.TCPDestination(net.LocalHostIP, 80)
 	settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{}}
 	manager := NewXmuxManager(XmuxConfig{}, func() XmuxConn { return &retirementTestClient{} })
-	globalDialerAccess.Lock()
-	previous := globalDialerMap
-	globalDialerMap = map[dialerConf]*XmuxManager{{dest, settings}: manager}
-	globalDialerAccess.Unlock()
-	t.Cleanup(func() {
-		RetireHTTPClients()
-		globalDialerAccess.Lock()
-		globalDialerMap = previous
-		globalDialerAccess.Unlock()
-	})
-	return dest, settings, manager
+	d := &dialer{ctx: t.Context(), settings: settings, xmux: map[dialerConf]*XmuxManager{{dest, settings}: manager}}
+	t.Cleanup(func() { _ = d.Close() })
+	return d, dest, settings, manager
 }
 
 func TestRetirementReservesSelectedStream(t *testing.T) {
-	dest, settings, _ := retirementTestPool(t)
-	transport, client := getHTTPClient(context.Background(), dest, settings)
+	d, dest, settings, _ := retirementTestPool(t)
+	transport, client, err := d.getHTTPClient(t.Context(), dest, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := client.Running.Load(); got != 1 {
 		t.Fatalf("selected stream has %d references, want 1", got)
 	}
-	if got := RetireHTTPClients(); got != 1 {
+	if got := d.RetireHTTPClients(); got != 1 {
 		t.Fatalf("retired %d clients, want 1", got)
 	}
 	if transport.IsClosed() {
 		t.Fatal("retirement closed a selected stream before it started")
 	}
-	if got := RetireHTTPClients(); got != 0 {
+	if got := d.RetireHTTPClients(); got != 0 {
 		t.Fatalf("repeat retirement found %d clients", got)
 	}
 	client.DoneRunning()
 	if got := transport.(*retirementTestClient).closeCalls.Load(); got != 1 {
 		t.Fatalf("drained transport closed %d times, want 1", got)
 	}
-	_, replacement := getHTTPClient(context.Background(), dest, settings)
+	_, replacement, err := d.getHTTPClient(t.Context(), dest, settings)
+	if err != nil {
+		t.Error(err)
+		return
+	}
 	if replacement == client {
 		t.Fatal("new stream selected a retired transport")
 	}
@@ -82,10 +81,13 @@ func TestRetirementReservesSelectedStream(t *testing.T) {
 }
 
 func TestRetirementWaitsForLastUploadRequest(t *testing.T) {
-	dest, settings, _ := retirementTestPool(t)
-	transport, client := getHTTPClient(context.Background(), dest, settings)
+	d, dest, settings, _ := retirementTestPool(t)
+	transport, client, err := d.getHTTPClient(t.Context(), dest, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
 	client.addRequest() // An upload POST still uses this client after rotation.
-	RetireHTTPClients()
+	d.RetireHTTPClients()
 	client.DoneRunning() // Release the session's reference.
 	if transport.IsClosed() {
 		t.Fatal("retirement closed an in-flight upload")
@@ -97,7 +99,7 @@ func TestRetirementWaitsForLastUploadRequest(t *testing.T) {
 }
 
 func TestRetirementClosesOutsidePoolLock(t *testing.T) {
-	dest, settings, manager := retirementTestPool(t)
+	d, dest, settings, manager := retirementTestPool(t)
 	client := manager.GetXmuxClient(context.Background())
 	closing, release, retired := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	client.XmuxConn.(*retirementTestClient).onClose = func() {
@@ -105,13 +107,17 @@ func TestRetirementClosesOutsidePoolLock(t *testing.T) {
 		<-release
 	}
 	go func() {
-		RetireHTTPClients()
+		d.RetireHTTPClients()
 		close(retired)
 	}()
 	<-closing
 	selected := make(chan *XmuxClient, 1)
 	go func() {
-		_, replacement := getHTTPClient(context.Background(), dest, settings)
+		_, replacement, err := d.getHTTPClient(t.Context(), dest, settings)
+		if err != nil {
+			t.Error(err)
+			return
+		}
 		selected <- replacement
 	}()
 	select {
@@ -145,7 +151,7 @@ func (c *retirementPacketClient) PostPacket(_ context.Context, _, _, _ string, b
 }
 
 func TestRetirementDrainsRotatedPacketUpload(t *testing.T) {
-	dest, settings, manager := retirementTestPool(t)
+	d, dest, _, manager := retirementTestPool(t)
 	manager.xmuxConfig.HMaxRequestTimes = &RangeConfig{From: 1, To: 1}
 	started, release := make(chan *retirementPacketClient, 1), make(chan struct{})
 	var releaseOnce sync.Once
@@ -155,7 +161,7 @@ func TestRetirementDrainsRotatedPacketUpload(t *testing.T) {
 		client.onClose = func() { close(client.closed) }
 		return client
 	}
-	conn, err := Dial(context.Background(), dest, settings)
+	conn, err := d.Dial(t.Context(), dest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +179,7 @@ func TestRetirementDrainsRotatedPacketUpload(t *testing.T) {
 		t.Fatalf("upload POST changed the stream concurrency count to %d, want 1", got)
 	}
 	// Request-budget expiry already detached the original download client.
-	if got := RetireHTTPClients(); got != 1 {
+	if got := d.RetireHTTPClients(); got != 1 {
 		t.Fatalf("retired %d clients, want the rotated upload", got)
 	}
 	if upload.IsClosed() {

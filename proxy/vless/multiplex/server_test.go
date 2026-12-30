@@ -8,24 +8,23 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
-func newLinkPair() (*transport.Link, *transport.Link) {
+func newLinkPair() (*buf.Link, *buf.Link) {
 	opt := pipe.WithoutSizeLimit()
 	uplinkReader, uplinkWriter := pipe.New(opt)
 	downlinkReader, downlinkWriter := pipe.New(opt)
 
-	uplink := &transport.Link{
+	uplink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
 
-	downlink := &transport.Link{
+	downlink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
@@ -34,14 +33,14 @@ func newLinkPair() (*transport.Link, *transport.Link) {
 }
 
 func TestRegressionOutboundLeak(t *testing.T) {
-	originalOutbounds := []*session.Outbound{{}}
-	serverCtx := session.ContextWithOutbounds(context.Background(), originalOutbounds)
+	originalOutbound := new(session.Outbound)
+	serverCtx := session.ContextWithOutbound(context.Background(), originalOutbound)
 
 	websiteUplink, websiteDownlink := newLinkPair()
 
-	dispatch := func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	dispatch := func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 		// Emulate DefaultDispatcher's context mutation while forwarding real data.
-		ob := session.OutboundsFromContext(ctx)[0]
+		ob := session.OutboundFromContext(ctx)
 		ob.Target = dest
 		return task.Run(ctx,
 			func() error { return buf.Copy(link.Reader, websiteDownlink.Writer) },
@@ -53,9 +52,9 @@ func TestRegressionOutboundLeak(t *testing.T) {
 
 	client := multiplex.NewClientWorker(context.Background(), *multiplexServerDownlink, multiplex.ClientStrategy{})
 
-	clientCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	clientCtx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80),
-	}})
+	})
 
 	multiplexClientUplink, multiplexClientDownlink := newLinkPair()
 
@@ -99,12 +98,12 @@ func TestRegressionOutboundLeak(t *testing.T) {
 		t.Error("download: ", res)
 	}
 
-	outbounds := session.OutboundsFromContext(serverCtx)
-	if outbounds[0] != originalOutbounds[0] {
-		t.Error("outbound got reassigned: ", outbounds[0])
+	outbound := session.OutboundFromContext(serverCtx)
+	if outbound != originalOutbound {
+		t.Error("outbound got reassigned: ", outbound)
 	}
 
-	if outbounds[0].Target.Address != nil {
-		t.Error("outbound target got leaked: ", outbounds[0].Target.String())
+	if outbound.Target.Address != nil {
+		t.Error("outbound target got leaked: ", outbound.Target.String())
 	}
 }
